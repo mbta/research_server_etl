@@ -2,6 +2,7 @@ import os
 import tempfile
 import datetime
 from io import StringIO
+from typing import List
 
 import paramiko
 import sqlalchemy as sa
@@ -10,6 +11,16 @@ from research_etl.utils.util_logging import ProcessLogger
 from research_etl.utils.util_rds import DatabaseManager
 from research_etl.utils.util_rds import copy_zip_csv_to_db
 from research_etl.utils.util_sftp import walk_sftp_dirs
+
+# catch-up load settings, used only by alt_run
+#
+# the catch-up folder holds service dates 2025-01-01 to 2026-11-15. each run loads
+# CATCH_UP_START to CATCH_UP_END (inclusive): change the dates and re-deploy for the next piece.
+CATCH_UP_FOLDER = "out/20261211"
+CATCH_UP_START = datetime.date(2025, 1, 1)
+CATCH_UP_END = datetime.date(2025, 1, 7)
+# lookup files have no service date, so load them once, with the last piece
+CATCH_UP_LOOKUPS = False
 
 
 def verify_partition(date: datetime.date, table: str, db_manager: DatabaseManager) -> None:
@@ -165,13 +176,48 @@ def run(db_manager: DatabaseManager) -> None:
             ssh_client.close()
 
 
+def select_catch_up_paths(
+    sftp_paths: List[str],
+    start: datetime.date,
+    end: datetime.date,
+    include_lookups: bool,
+) -> List[str]:
+    """
+    Filter file list to between `start` and `end` (inclusive), and sorts old -> new
+
+    lookup files (no leading YYYYMMDD in file name) are skipped, unless include_lookups
+    is True, then they are added after the data files
+    """
+    data_paths = []
+    lookup_paths = []
+    for sftp_path in sftp_paths:
+        file_name = sftp_path.split("/")[-1]
+        if not file_name[:8].isnumeric():
+            lookup_paths.append(sftp_path)
+        elif start <= datetime.datetime.strptime(file_name[:8], "%Y%m%d").date() <= end:
+            data_paths.append(sftp_path)
+
+    selected = sorted(data_paths, key=lambda path: path.split("/")[-1])
+    if include_lookups:
+        selected += sorted(lookup_paths, key=lambda path: path.split("/")[-1])
+
+    return selected
+
+
 def alt_run(db_manager: DatabaseManager) -> None:
     """
     main job event loop
 
-    load any csv.zip files available in the catch-up Korbato SFTP folder
+    load csv.zip files from the catch-up Korbato SFTP folder, for service dates from
+    CATCH_UP_START to CATCH_UP_END
     """
-    process_logger = ProcessLogger("catch_up_korbato")
+    process_logger = ProcessLogger(
+        "catch_up_korbato",
+        folder=CATCH_UP_FOLDER,
+        start_date=str(CATCH_UP_START),
+        end_date=str(CATCH_UP_END),
+        include_lookups=str(CATCH_UP_LOOKUPS),
+    )
     ssh_client = None
     sftp_client = None
     try:
@@ -180,11 +226,20 @@ def alt_run(db_manager: DatabaseManager) -> None:
         )
         sftp_client = ssh_client.open_sftp()
 
-        # sftp_paths = walk_sftp_dirs(sftp_client, "out/20240514")
-        # sftp_paths += walk_sftp_dirs(sftp_client, "out/20240517")
-        sftp_paths = walk_sftp_dirs(sftp_client, "out/20240711")
+        all_paths = walk_sftp_dirs(sftp_client, CATCH_UP_FOLDER)
+        sftp_paths = select_catch_up_paths(all_paths, CATCH_UP_START, CATCH_UP_END, CATCH_UP_LOOKUPS)
+        lookup_count = sum(not path.split("/")[-1][:8].isnumeric() for path in all_paths)
 
-        process_logger.add_metadata(file_count=len(sftp_paths))
+        # print counts before loading, to show the size of this piece and if the folder has lookup files
+        process_logger.add_metadata(
+            folder_file_count=len(all_paths),
+            folder_lookup_count=lookup_count,
+            file_count=len(sftp_paths),
+            print_log=True,
+        )
+        if not sftp_paths:
+            raise FileNotFoundError(f"no files to load from {CATCH_UP_FOLDER}")
+
         for sftp_path in sftp_paths:
             sftp_file = sftp_path.split("/")[-1]
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
