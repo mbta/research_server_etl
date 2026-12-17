@@ -17,8 +17,8 @@ from research_etl.utils.util_sftp import walk_sftp_dirs
 # the catch-up folder holds service dates 2025-01-01 to 2026-11-15. each run loads
 # CATCH_UP_START to CATCH_UP_END (inclusive): change the dates and re-deploy for the next piece.
 CATCH_UP_FOLDER = "out/20261211"
-CATCH_UP_START = datetime.date(2025, 1, 1)
-CATCH_UP_END = datetime.date(2025, 1, 7)
+CATCH_UP_START = datetime.date(2025, 1, 7)
+CATCH_UP_END = datetime.date(2025, 3, 1)
 # lookup files have no service date, so load them once, with the last piece
 CATCH_UP_LOOKUPS = False
 
